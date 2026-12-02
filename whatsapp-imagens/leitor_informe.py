@@ -336,6 +336,10 @@ class LeitorInforme:
         # Campos simples
         for chave, prefixos in ROTULOS.items():
             primeiro = self._achar(caixas, prefixos[0])
+            if primeiro is None and chave == "estoque_total_visual":
+                # Alguns informes vêm com outro texto no lugar de "ESTOQUE TOTAL VISUAL:" (ex.: "um")
+                resultado[chave] = self._estoque_total_pela_posicao(caixas, cab_dir, direita, resultado, avisos)
+                continue
             if primeiro is None:
                 resultado[chave] = None
                 avisos.append(f"rótulo de '{chave}' não encontrado")
@@ -356,6 +360,29 @@ class LeitorInforme:
 
         resultado["observacoes"] = "; ".join(avisos)
         return resultado
+
+    def _estoque_total_pela_posicao(self, caixas, cab_dir, direita, resultado, avisos):
+        """Estoque total sem o rótulo: o número grande do painel da direita, entre o Total do
+        "A Tamborar" e o quadro "Expedição Atualizada em Veículos"."""
+        total_dir = self._achar(caixas, "total", direita, abaixo_de=cab_dir.y1 - 1)
+        y_ini = total_dir.y1 if total_dir else cab_dir.y1
+        limites = [c.y0 for c in caixas if direita(c) and c.y0 > y_ini
+                   and (c.norm.startswith("expedicao") or c.norm.startswith("gestaodesucatas"))]
+        y_fim = min(limites, default=float("inf"))
+        numeros = [c for c in caixas if direita(c) and c.numero is not None and y_ini < c.cy < y_fim]
+        if not numeros:
+            avisos.append("rótulo de 'estoque_total_visual' não encontrado")
+            return None
+        maior = max(numeros, key=lambda c: c.altura)  # o estoque total é o número em destaque
+        valor = maior.numero
+        rotulo = " ".join(c.texto for c in caixas if direita(c) and c.numero is None and y_ini < c.cy < y_fim)
+        t1, t2 = resultado.get("tamborado_grelhado_total"), resultado.get("a_tamborar_total")
+        if t1 is None or t2 is None or abs(t1 + t2 - valor) > 0.01:
+            # Só avisa quando a soma não confirma o número (senão a Conferência já fica OK)
+            avisos.append(f"estoque total lido pela posição (rótulo na imagem: '{rotulo or 'nenhum'}')")
+        elif maior.confianca < CONFIANCA_MINIMA:
+            avisos.append(f"leitura incerta em 'estoque_total_visual' ({valor:g})")
+        return valor
 
 
 def main():
