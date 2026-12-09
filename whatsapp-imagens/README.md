@@ -169,6 +169,30 @@ direto para um `.zip`. Rodar de novo com uma exportação mais nova só acrescen
 | `--remetente "Maria"` | só imagens de quem tem esse nome |
 | `--mes-primeiro` | se o celular exporta datas no formato americano (MM/DD) |
 
+## Follow de descarga (grupo de logística)
+
+`follow_descarga.py` lê a exportação do grupo de logística e acompanha as carretas das listas
+(ROTELE, ZERO HUM, Escala, Transferência por cidade e Entrega), que são reenviadas a cada atualização:
+
+- **✅ = descarregou** (vale a primeira versão da lista em que o ✅ aparece).
+- **Saiu sem ✅**: a carreta estava numa versão e sumiu da seguinte sem ter recebido ✅ (alerta). Se
+  ela voltar depois, o alerta é cancelado; se só passou para outra seção (ex.: Escala → Transferência),
+  o status é "Mudou de seção".
+- **Ciclo**: a mensagem "Status parque de Vasilhame" fecha o ciclo; a última versão antes dela é a foto
+  final, e carreta sem ✅ nela fica "Pendente no fechamento".
+- Mensagens soltas que citam a placa (ex.: "9A10 foi retirado 4 bc 350ml") vão para a coluna Comentários.
+
+No celular: grupo → ⋮ → Mais → Exportar conversa (sem mídia basta). Depois, no cmd:
+
+```bash
+py follow_descarga.py "C:\caminho\LOGÍSTICA - PUXADA#RETORNO.zip" --saida "C:\caminho\da\pasta"
+```
+
+Gera `follow_descarga.xlsx` (abas Carretas, Alertas e Ciclos) e `follow_descarga.txt` (o "Follow
+Descarga" de cada ciclo pronto para colar no grupo, o mais recente primeiro). Cada execução refaz os
+arquivos a partir da exportação inteira. Aceita exportação do Android e do iPhone (descobre sozinho se
+a data vem como dia/mês ou mês/dia).
+
 ## Testar a leitura de uma imagem
 
 ```bash
