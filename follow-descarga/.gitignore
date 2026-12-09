@@ -1,0 +1,10 @@
+# dados locais: sessão do WhatsApp, configuração, registro de mensagens e saídas
+sessao_whatsapp.sqlite3*
+config.json
+monitor.log
+monitor.pid
+parar.flag
+qrcode_whatsapp.png
+registro/
+saida/
+__pycache__/
