@@ -22,6 +22,6 @@ if errorlevel 1 (
 )
 
 if not exist saida mkdir saida
-%PY% monitorar_grupo.py --sem-estoque --follow-grupo "PUXADA" --follow-saida "%~dp0saida"
+%PY% monitorar_grupo.py --sem-estoque --follow-grupo "PUXADA#RETORNO" --follow-saida "%~dp0saida"
 echo.
 pause
