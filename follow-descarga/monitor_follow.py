@@ -60,6 +60,9 @@ PORTA_TRAVA = 50000 + int(hashlib.sha1(str(PASTA).casefold().encode()).hexdigest
 SAIDA_JA_RODANDO = 3
 ESPERA_FOLLOW = 8          # segundos sem mensagem nova antes de refazer o follow
 ESPERA_TENTAR = 60         # segundos entre tentativas quando a planilha está aberta / pasta indisponível
+ESPERA_ALERTA = timedelta(minutes=3)  # a carreta precisa continuar fora do follow por 3 min antes do alerta
+VERIFICAR_ALERTAS = 30     # segundos entre verificações de alertas pendentes
+ALERTA_VELHO = timedelta(hours=2)     # saída mais antiga que isso (PC estava desligado) não vira mensagem
 JANELA_DUPLICADA = timedelta(minutes=2)
 TIPO_REVOGAR, TIPO_EDICAO = 0, 14  # ProtocolMessage: mensagem apagada / editada
 
@@ -190,6 +193,32 @@ def interpretar(evento) -> dict | None:
     return {**base, "tipo": "msg", "texto": texto} if texto else None
 
 
+def numero_de(cliente, origem, cache: dict) -> str:
+    """Telefone de quem enviou (o WhatsApp às vezes mostra um código interno, o LID, no lugar)."""
+    for jid in (origem.Sender, origem.SenderAlt):
+        if jid.User and jid.Server == "s.whatsapp.net":
+            return jid.User
+    for jid in (origem.Sender, origem.SenderAlt):
+        if jid.User and jid.Server == "lid":
+            if jid.User not in cache:
+                try:
+                    cache[jid.User] = cliente.get_pn_from_lid(jid).User
+                except Exception:
+                    cache[jid.User] = ""
+            if cache[jid.User]:
+                return cache[jid.User]
+    return ""
+
+
+def formatar_telefone(numero: str) -> str:
+    """5567999006860 -> +55 67 99900-6860"""
+    d = re.sub(r"\D", "", numero or "")
+    if d.startswith("55") and len(d) in (12, 13):
+        resto = d[4:]
+        return f"+55 {d[2:4]} {resto[:-4]}-{resto[-4:]}"
+    return f"+{d}" if d else ""
+
+
 def _normal(texto: str) -> str:
     return re.sub(r"\s+", " ", texto or "").strip().casefold()
 
@@ -225,10 +254,14 @@ class Registro:
             for r in registros:
                 f.write(json.dumps(r, ensure_ascii=False) + "\n")
 
-    def registrar(self, evento) -> bool:
+    def registrar(self, evento, cliente=None, cache_lid: dict | None = None) -> bool:
         dado = interpretar(evento)
         if dado is None:
             return False
+        if cliente is not None:
+            numero = numero_de(cliente, evento.Info.MessageSource, cache_lid if cache_lid is not None else {})
+            if numero:
+                dado["numero"] = numero
         with self._trava():
             if dado["tipo"] == "msg" and dado["id"] in {r.get("id") for r in self._ler() if r["tipo"] == "msg"}:
                 return False  # o WhatsApp às vezes entrega a mesma mensagem de novo
@@ -250,6 +283,65 @@ class Registro:
         ordenadas = sorted(msgs.values(), key=lambda m: (m["quando"], m["ordem"]))
         return [fd.Mensagem(datetime.fromisoformat(m["quando"]), m.get("remetente") or "?", m["texto"].strip())
                 for m in ordenadas]
+
+    def numeros(self) -> dict:
+        """(horário, nome) da mensagem -> telefone de quem enviou."""
+        return {(r["quando"], r.get("remetente") or "?"): r["numero"]
+                for r in self._ler() if r["tipo"] == "msg" and r.get("numero")}
+
+    def alertas_pendentes(self, agora: datetime) -> list[tuple[str, str]]:
+        """Carretas que saíram do follow sem ✅ e ainda não foram avisadas: [(chave, texto da mensagem)].
+
+        Na primeira vez (sem arquivo de alertas), o que já existe é só marcado como avisado, para o
+        histórico não virar uma enxurrada de mensagens."""
+        arquivo = self.pasta / "alertas_enviados.json"
+        mensagens = self.mensagens()
+        follows = fd.acompanhar(mensagens) if mensagens else []
+        saidas = []
+        for f in follows:
+            for c in f.carretas.values():
+                if c.status == "Saiu sem ✅" and c.saiu_em:
+                    saidas.append((f"{c.placa}|{c.saiu_em.isoformat()}", f, c))
+        try:
+            enviados = set(json.loads(arquivo.read_text(encoding="utf-8")))
+        except (FileNotFoundError, json.JSONDecodeError):
+            arquivo.write_text(json.dumps(sorted(k for k, _, _ in saidas)), encoding="utf-8")
+            return []
+        numeros = self.numeros()
+        pendentes, velhos = [], []
+        for chave, f, c in saidas:
+            if chave in enviados or agora - c.saiu_em < ESPERA_ALERTA:
+                continue
+            if agora - c.saiu_em > ALERTA_VELHO:
+                velhos.append(chave)  # chegou atrasado (PC desligado): só marca, sem mensagem
+                continue
+            numero = numeros.get((c.saiu_em.isoformat(), c.saiu_por or "?"), "")
+            quem = c.saiu_por or "?"
+            if numero:
+                quem += f" ({formatar_telefone(numero)})"
+            linhas = [
+                "⚠️ Carreta saiu do follow sem ✅",
+                f"Placa: {c.placa}" + (f" ({c.ultima.revenda})" if c.ultima.revenda else ""),
+                f"Produtos: {c.ultima.produtos or '-'}",
+                f"Saiu na lista enviada em {c.saiu_em:%d/%m às %H:%M}",
+                f"Enviada por: {quem}",
+                f"Estava no follow desde {c.entrou:%d/%m %H:%M} (última vez na lista de {c.visto_ate:%d/%m %H:%M})",
+            ]
+            if f.status_em:
+                linhas.append(f"Follow após o Status parque de Vasilhame de {f.status_em:%d/%m %H:%M}")
+            pendentes.append((chave, "\n".join(linhas)))
+        if velhos:
+            arquivo.write_text(json.dumps(sorted(enviados | set(velhos))), encoding="utf-8")
+        return pendentes
+
+    def marcar_alerta(self, chave: str) -> None:
+        arquivo = self.pasta / "alertas_enviados.json"
+        try:
+            enviados = set(json.loads(arquivo.read_text(encoding="utf-8")))
+        except (FileNotFoundError, json.JSONDecodeError):
+            enviados = set()
+        enviados.add(chave)
+        arquivo.write_text(json.dumps(sorted(enviados)), encoding="utf-8")
 
     def importar(self, exportacao: Path) -> tuple[int, int]:
         """Acrescenta as mensagens da exportação que ainda não estão no registro. Devolve (novas, puladas)."""
@@ -311,6 +403,10 @@ class Registro:
 class Monitor:
     def __init__(self, config: dict):
         self.config = config
+        self.cliente = None
+        self.cache_lid: dict = {}
+        self.alerta_para = config.get("alerta_para", "eu")  # "eu" = conversa do próprio número; "" = desligado
+        self.ultima_verificacao_alertas = 0.0
         self.registro = Registro(PASTA_REGISTRO, Path(config.get("saida") or SAIDA_PADRAO))
         self.grupo_jid = config.get("grupo_jid")
         self.grupo_nome = config.get("grupo_nome", "")
@@ -410,15 +506,43 @@ class Monitor:
                 evento = self.fila.get(timeout=1)
             except queue.Empty:
                 agora = time.monotonic()
+                if self.alerta_para and self.conectado.is_set() and self.grupo_jid \
+                        and agora - self.ultima_verificacao_alertas >= VERIFICAR_ALERTAS:
+                    self.enviar_alertas()
                 if self.pendente and agora - self.ultima_msg >= ESPERA_FOLLOW \
                         and agora - self.ultima_tentativa >= (ESPERA_TENTAR if self._aviso else 0):
                     self.publicar()
                 continue
             try:
-                if self.registro.registrar(evento):
+                if self.registro.registrar(evento, self.cliente, self.cache_lid):
                     self.pendente, self.ultima_msg = True, time.monotonic()
             except Exception:
                 log.exception("Erro inesperado; o monitor continua rodando.")
+
+    def destino_alerta(self):
+        from neonize.utils.jid import build_jid
+        if self.alerta_para == "eu":
+            return build_jid(self.cliente.get_me().JID.User)  # conversa "(você)" do número conectado
+        return build_jid(re.sub(r"\D", "", self.alerta_para))
+
+    def enviar_alertas(self) -> None:
+        self.ultima_verificacao_alertas = time.monotonic()
+        try:
+            pendentes = self.registro.alertas_pendentes(datetime.now())
+            if not pendentes:
+                return
+            destino = self.destino_alerta()
+        except Exception:
+            log.exception("Erro ao verificar os alertas; tento de novo em seguida.")
+            return
+        for chave, texto in pendentes:
+            try:
+                self.cliente.send_message(destino, texto)
+            except Exception as erro:
+                log.warning(f"Não consegui enviar o alerta da carreta {chave.split('|')[0]} ({erro}); tento de novo.")
+                return
+            self.registro.marcar_alerta(chave)
+            log.info(f"Alerta enviado: carreta {chave.split('|')[0]} saiu do follow sem ✅.")
 
     def publicar(self) -> None:
         self.ultima_tentativa = time.monotonic()
@@ -450,6 +574,10 @@ def main() -> None:
     p.add_argument("--grupo", help="nome (ou parte do nome) do grupo; sem isso, pergunta na primeira vez")
     p.add_argument("--trocar-grupo", action="store_true", help="esquece o grupo salvo e pergunta de novo")
     p.add_argument("--saida", help="pasta da planilha e do texto (padrão: pasta 'saida' aqui)")
+    p.add_argument("--alerta-para", metavar="NUMERO",
+                   help="número que recebe o alerta de carreta que saiu sem ✅ (padrão: o próprio número, "
+                        "na conversa \"(você)\")")
+    p.add_argument("--sem-alerta", action="store_true", help="não envia alertas pelo WhatsApp")
     p.add_argument("--importar", type=Path, metavar="EXPORTACAO",
                    help="traz o histórico de uma exportação do grupo (.zip ou .txt) e sai")
     args = p.parse_args()
@@ -461,6 +589,11 @@ def main() -> None:
     if args.saida:
         config["saida"] = args.saida.strip().strip('"')
     config.setdefault("saida", str(SAIDA_PADRAO))
+    if args.alerta_para:
+        numero = re.sub(r"\D", "", args.alerta_para)
+        config["alerta_para"] = ("55" + numero) if len(numero) in (10, 11) else numero
+    if args.sem_alerta:
+        config["alerta_para"] = ""
     salvar_config(config)
 
     if args.importar:  # não conecta ao WhatsApp; pode rodar com o monitor ligado
@@ -499,6 +632,7 @@ def main() -> None:
     monitor = Monitor(config)
     os.chdir(PASTA)  # a sessão do WhatsApp fica salva nesta pasta
     cliente = NewClient(ARQUIVO_SESSAO)
+    monitor.cliente = cliente
     cliente.event.qr(monitor.ao_receber_qr)
     cliente.event(ConnectedEv)(monitor.ao_conectar)
     cliente.event(LoggedOutEv)(monitor.ao_desconectar_sessao)
@@ -509,6 +643,10 @@ def main() -> None:
     except OSError:
         pass
     log.info(f"Saída: {monitor.registro.saida}")
+    if monitor.alerta_para:
+        destino = "a conversa \"(você)\" deste número" if monitor.alerta_para == "eu" \
+            else formatar_telefone(monitor.alerta_para)
+        log.info(f"Alertas de carreta que saiu sem ✅: enviados para {destino}")
     log.info("Conectando ao WhatsApp...")
 
     def conectar():

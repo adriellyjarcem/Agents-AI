@@ -29,6 +29,27 @@ listas editadas ou apagadas), ele refaz o follow e grava, na pasta `saida`:
 - Listas sem o título DESCARGA / ROTELE / ZERO HUM também são reconhecidas: basta ter 3 ou mais
   carretas e 🚚 ou ✅.
 
+## Alerta pelo WhatsApp
+
+Quando uma carreta sai do follow sem ✅, o monitor manda uma mensagem com a placa, os produtos, o horário
+da lista em que ela sumiu e quem enviou essa lista (nome e telefone). Exemplo:
+
+```
+⚠️ Carreta saiu do follow sem ✅
+Placa: 8B52 (ROTELE)
+Produtos: orig 300/ Skol 300/bc 300
+Saiu na lista enviada em 08/12 às 10:13
+Enviada por: Maikon colman Coordenador (+55 67 98877-6655)
+Estava no follow desde 08/12 06:04 (última vez na lista de 08/12 10:09)
+```
+
+- Por padrão vai para a conversa **"(você)"** do número conectado (mensagens para si mesmo).
+  Para mandar a outro número: `py monitor_follow.py --alerta-para "67 99999-9999"`. Para desligar: `--sem-alerta`.
+- O alerta só sai se a carreta continuar fora do follow por **3 minutos** (uma lista velha repostada
+  não gera alarme falso), e cada saída é avisada uma vez.
+- Na primeira vez, as saídas que já existiam no histórico não geram mensagem; saídas com mais de 2 horas
+  (PC estava desligado) também não.
+
 ## Instalar (uma vez)
 
 1. Instale o Python ([python.org](https://www.python.org/downloads/)) e marque **"Add python.exe to PATH"**.
