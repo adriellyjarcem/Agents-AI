@@ -11,7 +11,7 @@ If fso.FileExists(cfg) Then
   Set arq = fso.OpenTextFile(cfg, 1)
   If Not arq.AtEndOfStream Then
     conteudo = arq.ReadAll
-    ok = (InStr(conteudo, "grupo_jid") > 0) Or (InStr(conteudo, "visitas_contato") > 0)
+    ok = (InStr(conteudo, "grupo_jid") > 0) Or (InStr(conteudo, "visitas_contato") > 0) Or (InStr(conteudo, "follow_saida") > 0)
   End If
   arq.Close
 End If

@@ -301,7 +301,7 @@ def acompanhar(mensagens: list[Mensagem]) -> list[Follow]:
             # Estava na descarga e agora aparece na mensagem sem o título/bloco de descarga:
             # continua valendo como descarga (não é "saiu sem ✅")
             na_lista = {ln.placa for ln in linhas}
-            mantidas = [p for p in anteriores if p not in na_lista and p in fora]
+            mantidas = [p for p in anteriores if p not in na_lista and p in fora and not atual.carretas[p].ok_em]
             if not linhas and not mantidas:
                 continue  # lista sem carreta de descarga: não é uma versão do follow
             atual.versoes += 1

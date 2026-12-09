@@ -198,6 +198,28 @@ Gera `follow_descarga.xlsx` (abas Carretas, Alertas e Follows) e `follow_descarg
 Descarga" pronto para colar no grupo, o mais recente primeiro). Cada execução refaz os arquivos a partir
 da exportação inteira. Aceita exportação do Android e do iPhone.
 
+### Follow ao vivo (ligado no WhatsApp)
+
+O monitor também pode acompanhar o grupo de logística sozinho: guarda cada mensagem de texto do grupo
+(com edições e mensagens apagadas) e, alguns segundos depois de cada lista nova, refaz o follow com as
+mesmas regras e grava `follow_descarga.xlsx` e `follow_descarga.txt` na pasta escolhida. O número
+conectado precisa participar do grupo.
+
+Configurar (uma vez), no cmd, na pasta do monitor:
+
+```bash
+py monitorar_grupo.py --follow-grupo "LOGÍSTICA - PUXADA" --follow-saida "C:\caminho\Follow descarga"
+```
+
+Trazer o histórico de antes de ligar (uma vez; não duplica o que o monitor já recebeu):
+
+```bash
+py follow_ao_vivo.py --importar "C:\caminho\LOGÍSTICA - PUXADA#RETORNO.zip"
+```
+
+Depois, reinicie o monitor (`parar_monitor.bat` e `iniciar_oculto.vbs`). Se a planilha estiver aberta
+no Excel ou o OneDrive fora, o monitor tenta de novo a cada minuto. Para desligar: `--sem-follow`.
+
 ## Testar a leitura de uma imagem
 
 ```bash

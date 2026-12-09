@@ -47,6 +47,7 @@ try:
     import coletar_imagens as ci  # noqa: E402
     from leitor_informe import ErroLeitura, LeitorInforme  # noqa: E402
     from visitas import ColetorVisitas  # noqa: E402
+    from follow_ao_vivo import ColetorFollow  # noqa: E402
 except ModuleNotFoundError as erro:
     sys.exit(f"Falta a biblioteca '{erro.name}'. Rode o instalar.bat, ou no cmd, nesta pasta:\n"
              f"  py -m pip install -r requirements.txt")
@@ -61,7 +62,8 @@ ARQUIVO_PID = PASTA / "monitor.pid"
 # porta, então dá para ter um monitor em outra pasta (outro aparelho conectado no mesmo número).
 PORTA_TRAVA = 49000 + int(hashlib.sha1(str(PASTA).casefold().encode()).hexdigest(), 16) % 1000
 SAIDA_JA_RODANDO = 3
-ESPERA_COPIA = 60  # segundos entre tentativas de copiar para a pasta de destino
+ESPERA_COPIA = 60
+ESPERA_FOLLOW = 8  # segundos sem mensagem nova no grupo antes de refazer o follow (a lista vem em rajadas)  # segundos entre tentativas de copiar para a pasta de destino
 ESPERA_PLANILHA_ABERTA = 60  # segundos entre tentativas quando a planilha está aberta no Excel
 
 log = logging.getLogger("monitor")
@@ -160,9 +162,20 @@ class Monitor:
         self.visitas_pendente = self.visitas is not None  # ao abrir, confere as pastas uma vez
         self.ultima_tentativa_visitas = 0.0
         self._aviso_visitas = None
+        # Follow de descarga: mensagens de texto do grupo de logística
+        self.follow = None
+        if config.get("follow_saida") and (config.get("follow_grupo_jid") or config.get("follow_grupo_nome")):
+            self.follow = ColetorFollow(PASTA / "follow", Path(config["follow_saida"]))
+        self.follow_jid = config.get("follow_grupo_jid")
+        self.antes_do_follow: list = []  # mensagens de grupo que chegaram antes de achar o grupo do follow
+        self.follow_pendente = self.follow is not None  # ao abrir, refaz o follow uma vez
+        self.follow_ultima_msg = 0.0
+        self.ultima_tentativa_follow = 0.0
+        self._aviso_follow = None
         self.pasta_imagens = pasta_imagens
         self.config = config
-        self.leitor = LeitorInforme()
+        # O leitor de imagens (OCR) só é preciso quando esta pasta lê os informes de estoque
+        self.leitor = LeitorInforme() if config.get("estoque", True) else None
         self.fila: queue.Queue = queue.Queue()
         self.conectado = threading.Event()
         self.encerrar = threading.Event()
@@ -208,8 +221,14 @@ class Monitor:
             if self.visitas is not None and not origem.IsFromMe:
                 self.fila.put(("privada", cliente, evento))  # confere o contato em segundo plano
             return
+        if self.follow is not None:
+            with self.trava:
+                if self.follow_jid is None:
+                    self.antes_do_follow.append((cliente, evento))
+                elif chave_jid(origem.Chat) == self.follow_jid:
+                    self.fila.put(("follow", cliente, evento))
         if not self.estoque:
-            return  # esta pasta só coleta visitas
+            return  # esta pasta não lê os informes de estoque
         midia = midia_da_mensagem(evento.Message)
         if midia is None:
             return
@@ -270,9 +289,16 @@ class Monitor:
                     self.copiar()
                 if self.visitas_pendente and time.monotonic() - self.ultima_tentativa_visitas >= ESPERA_COPIA:
                     self.publicar_visitas()
+                agora = time.monotonic()
+                if self.follow_pendente and agora - self.follow_ultima_msg >= ESPERA_FOLLOW \
+                        and agora - self.ultima_tentativa_follow >= (ESPERA_COPIA if self._aviso_follow else 0):
+                    self.publicar_follow()
                 continue
             try:
-                if tarefa[0] == "privada":
+                if tarefa[0] == "follow":
+                    if self.follow.registrar(tarefa[2]):
+                        self.follow_pendente, self.follow_ultima_msg = True, time.monotonic()
+                elif tarefa[0] == "privada":
                     if self.visitas.eh_do_contato(tarefa[1], tarefa[2]) and self.visitas.registrar(tarefa[1], tarefa[2]):
                         self.publicar_visitas()
                 elif tarefa[0] == "baixar":
@@ -301,6 +327,50 @@ class Monitor:
             log.info("Visitas: pastas atualizadas.")
             self._aviso_visitas = None
         self.visitas_pendente = False
+
+    def publicar_follow(self) -> None:
+        """Refaz o follow de descarga; se a planilha estiver aberta ou o destino fora, tenta depois."""
+        self.ultima_tentativa_follow = time.monotonic()
+        try:
+            resumo = self.follow.publicar()
+        except OSError as erro:
+            if self._aviso_follow is None or self.ultima_tentativa_follow - self._aviso_follow > 1800:
+                self._aviso_follow = self.ultima_tentativa_follow  # avisa no máximo a cada 30 min
+                motivo = ("a planilha está aberta no Excel" if isinstance(erro, PermissionError) else erro)
+                log.warning(f"Follow: não consegui gravar em {self.follow.destino} ({motivo}). "
+                            f"As mensagens estão guardadas; tento de novo a cada {ESPERA_COPIA // 60} min.")
+            self.follow_pendente = True
+            return
+        self._aviso_follow = None
+        self.follow_pendente = False
+        if resumo:
+            log.info(f"Follow atualizado: {resumo}")
+
+    def achar_grupo_follow(self, cliente) -> None:
+        """Acha o grupo do follow pelo nome configurado e guarda a escolha."""
+        nome = self.config.get("follow_grupo_nome", "")
+        grupos = list(cliente.get_joined_groups())
+        alvo = ci.normalizar(nome)
+        achados = [g for g in grupos if alvo in ci.normalizar(g.GroupName.Name)]
+        exatos = [g for g in achados if ci.normalizar(g.GroupName.Name) == alvo]
+        achados = exatos or achados
+        if len(achados) != 1:
+            nomes = "\n  ".join(g.GroupName.Name for g in (achados or grupos))
+            log.error(f'Follow: "{nome}" {"combina com mais de um grupo" if achados else "não encontrado"}. '
+                      f"Grupos deste número:\n  {nomes}\nO follow fica desligado até corrigir --follow-grupo.")
+            with self.trava:
+                self.follow, self.antes_do_follow = None, []
+            return
+        grupo = achados[0]
+        with self.trava:
+            self.follow_jid = chave_jid(grupo.JID)
+            self.config.update(follow_grupo_jid=self.follow_jid, follow_grupo_nome=grupo.GroupName.Name)
+            salvar_config(self.config)
+            pendentes, self.antes_do_follow = self.antes_do_follow, []
+        log.info(f'Follow: acompanhando o grupo "{grupo.GroupName.Name}".')
+        for cliente_, evento in pendentes:
+            if chave_jid(evento.Info.MessageSource.Chat) == self.follow_jid:
+                self.fila.put(("follow", cliente_, evento))
 
     def baixar(self, cliente, evento) -> Path | None:
         info = evento.Info
@@ -428,6 +498,9 @@ def main() -> None:
     p.add_argument("--sem-estoque", action="store_true",
                    help="esta pasta não lê os informes de estoque (ex.: um monitor só para as visitas)")
     p.add_argument("--com-estoque", action="store_true", help="volta a ler os informes de estoque")
+    p.add_argument("--follow-grupo", metavar="NOME", help="grupo das listas de descarga (nome ou parte do nome)")
+    p.add_argument("--follow-saida", metavar="PASTA", help="pasta da planilha e do texto do follow de descarga")
+    p.add_argument("--sem-follow", action="store_true", help="para de acompanhar o follow de descarga")
     args = p.parse_args()
 
     configurar_log()
@@ -461,16 +534,30 @@ def main() -> None:
         config["estoque"] = False
     if args.com_estoque:
         config.pop("estoque", None)
+    if args.follow_grupo:
+        config["follow_grupo_nome"] = args.follow_grupo.strip().strip('"')
+        config.pop("follow_grupo_jid", None)  # acha o grupo de novo pelo nome ao conectar
+    if args.follow_saida:
+        config["follow_saida"] = args.follow_saida.strip().strip('"')
+    if args.sem_follow:
+        for chave in ("follow_grupo_nome", "follow_grupo_jid", "follow_saida"):
+            config.pop(chave, None)
     salvar_config(config)
+    tem_follow = bool(config.get("follow_saida") and (config.get("follow_grupo_nome") or config.get("follow_grupo_jid")))
+    if bool(config.get("follow_saida")) != bool(config.get("follow_grupo_nome") or config.get("follow_grupo_jid")):
+        log.warning("Follow: falta configurar " + ("--follow-grupo" if config.get("follow_saida")
+                                                   else "--follow-saida") + "; o follow de descarga está desligado.")
     if bool(config.get("visitas_contato")) != bool(config.get("visitas_pasta")):
         log.warning("Visitas: falta configurar " + ("--visitas-pasta" if config.get("visitas_contato")
                                                      else "--visitas-contato") + "; a coleta de visitas está desligada.")
     mudou_config = bool(args.copiar_para or args.sem_copia or args.planilha or args.pasta_imagens
                         or args.visitas_contato or args.visitas_pasta or args.sem_visitas
-                        or args.sem_estoque or args.com_estoque)
-    if config.get("estoque", True) is False and not (config.get("visitas_contato") and config.get("visitas_pasta")):
-        sys.exit("Esta pasta está com o estoque desligado (--sem-estoque) e sem visitas configuradas: "
-                 "não há nada para monitorar. Use --visitas-contato e --visitas-pasta.")
+                        or args.sem_estoque or args.com_estoque
+                        or args.follow_grupo or args.follow_saida or args.sem_follow)
+    if config.get("estoque", True) is False and not tem_follow \
+            and not (config.get("visitas_contato") and config.get("visitas_pasta")):
+        sys.exit("Esta pasta está com o estoque desligado (--sem-estoque) e sem visitas nem follow configurados: "
+                 "não há nada para monitorar.")
 
     # Duas cópias ao mesmo tempo brigariam pela mesma sessão do WhatsApp
     trava = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -508,6 +595,8 @@ def main() -> None:
         log.info(f"Cópia depois de cada lançamento: {monitor.copia}")
     if monitor.visitas:
         log.info(f"Visitas: mensagens de {config['visitas_contato']} vão para {monitor.visitas.destino}")
+    if monitor.follow:
+        log.info(f'Follow: grupo "{config.get("follow_grupo_nome", "")}" -> {monitor.follow.destino}')
     log.info("Conectando ao WhatsApp...")
     def conectar():
         try:
@@ -530,13 +619,16 @@ def main() -> None:
         while not monitor.conectado.wait(1):
             if pediram_para_parar():
                 break
+        if monitor.follow and monitor.follow_jid is None and monitor.conectado.is_set():
+            monitor.achar_grupo_follow(cliente)
         if monitor.estoque and monitor.conectado.is_set() and monitor.alvo is None and not monitor.encerrar.is_set():
             monitor.escolher_grupo(cliente, args.grupo)
         if monitor.alvo and not monitor.encerrar.is_set():
             log.info(f'Monitorando o grupo "{monitor.nome_alvo}". Deixe esta janela aberta ou minimizada '
                      f'(Ctrl+C para sair).')
         elif not monitor.estoque and monitor.conectado.is_set() and not monitor.encerrar.is_set():
-            log.info("Monitorando só as visitas (estoque desligado nesta pasta). "
+            partes = [n for n, ativo in (("as visitas", monitor.visitas), ("o follow de descarga", monitor.follow)) if ativo]
+            log.info(f"Monitorando {' e '.join(partes) or 'nada'} (estoque desligado nesta pasta). "
                      "Deixe esta janela aberta ou minimizada (Ctrl+C para sair).")
         while not monitor.encerrar.wait(1):
             pediram_para_parar()
