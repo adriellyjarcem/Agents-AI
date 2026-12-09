@@ -15,7 +15,8 @@ listas editadas ou apagadas), ele refaz o follow e grava, na pasta `saida`:
 ## Regras
 
 - Só entram as carretas de descarga. **Escala, Transferência e Entrega ficam de fora.**
-- O follow é montado **depois de cada "Status parque de Vasilhame"**. A referência é a última carreta
+- O follow é montado **depois de cada "Status parque de Vasilhame" enviado de manhã** (05:00 às 11:59).
+  O status enviado à noite é ignorado. A referência é a última carreta
   descarregada antes do status, e as carretas sem ✅ da lista anterior continuam no follow novo.
 - **✅ = descarregou** (vale a primeira lista em que o ✅ aparece).
 - **Saiu sem ✅**: a carreta estava numa lista e sumiu da seguinte sem ter recebido ✅. É um alerta, e

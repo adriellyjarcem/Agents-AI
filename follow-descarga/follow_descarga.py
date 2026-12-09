@@ -9,7 +9,8 @@ Regras:
     carreta e a estrutura da lista (🚚 ou ✅).
   - Só entram as carretas de descarga: Escala, Transferência (Aquidauana, Corumbá, Coxim) e Entrega
     ficam de fora. A carreta é identificada pela placa.
-  - O follow é montado DEPOIS de cada mensagem "Status parque de Vasilhame". A referência é a última
+  - O follow é montado DEPOIS de cada mensagem "Status parque de Vasilhame" enviada de MANHÃ
+    (05:00 às 11:59; o status enviado à noite é ignorado). A referência é a última
     carreta descarregada (✅) antes do status; as carretas sem ✅ da última lista antes do status
     passam para o follow novo.
   - ✅ = descarregou (vale a primeira versão em que o ✅ aparece).
@@ -54,6 +55,8 @@ CABECALHO_IOS = re.compile(r"^\[(\d{1,2})/(\d{1,2})/(\d{2,4}),? (\d{1,2}:\d{2}(?
 CABECALHO_ANDROID = re.compile(r"^(\d{1,2})/(\d{1,2})/(\d{2,4}),? (\d{1,2}:\d{2}(?::\d{2})?)(?:\s*([AaPp])\.?\s*[Mm]\.?)? - ([^:]+): ?(.*)$")
 TITULO_FOLLOW = re.compile(r"^\W*(DESCARGA|ROTELE|ZERO\s*HUM|FOLLOW)\b", re.IGNORECASE)
 VASILHAME = re.compile(r"status\s+parque\s+de\s+vasilhame", re.IGNORECASE)
+# Só o Status parque de Vasilhame enviado de MANHÃ abre um follow novo (o da noite é ignorado)
+MANHA_INICIO, MANHA_FIM = 5, 12  # das 05:00 às 11:59
 # Carreta: final de placa (8J97, 0f44) ou placa inteira (SLZ9A03, QAZ6H13)
 RE_PLACA = re.compile(r"^\s*([0-9][A-Za-z][0-9]{2}|[A-Za-z]{3}[0-9][A-Za-z0-9][0-9]{2})(?![0-9A-Za-z])(.*)$")
 RE_PLACA_SOLTA = re.compile(r"(?<![0-9A-Za-z])([0-9][A-Za-z][0-9]{2}|[A-Za-z]{3}[0-9][A-Za-z0-9][0-9]{2})(?![0-9A-Za-z])")
@@ -279,7 +282,7 @@ def acompanhar(mensagens: list[Mensagem]) -> list[Follow]:
     anteriores: set = set()
     for msg in mensagens:
         atual = follows[-1]
-        if VASILHAME.search(msg.texto[:200]):
+        if VASILHAME.search(msg.texto[:200]) and MANHA_INICIO <= msg.quando.hour < MANHA_FIM:
             atual.fim = msg.quando
             descarregadas = [c for c in atual.carretas.values() if c.ok_em]
             ref = max(descarregadas, key=lambda c: (c.ok_em, c.ok_pos)) if descarregadas else atual.referencia
