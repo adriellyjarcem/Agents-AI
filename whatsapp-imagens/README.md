@@ -180,6 +180,9 @@ listas que são reenviadas a cada atualização (blocos ROTELE / ZERO HUM / "�
 - **✅ = descarregou** (vale a primeira lista em que o ✅ aparece).
 - **Saiu sem ✅**: a carreta estava numa lista e sumiu da seguinte sem ter recebido ✅ (alerta). Se ela
   voltar depois, o alerta é cancelado.
+- Carreta que estava na descarga e depois aparece **sem o título/bloco de descarga** (ex.: só na Escala
+  ou na Transferência) continua valendo como descarga; um ✅ dado fora da descarga não conta. Lista
+  postada sem o título "DESCARGA" também é reconhecida (3 ou mais carretas com 🚚 ou ✅).
 - **Placa corrigida**: sumiu, mas na mesma lista apareceu outra placa com os mesmos produtos
   (ex.: 7G87 → 7G86). Fica registrado, sem alerta.
 - O próximo status fecha o follow: o que estiver sem ✅ fica "Pendente no fechamento".

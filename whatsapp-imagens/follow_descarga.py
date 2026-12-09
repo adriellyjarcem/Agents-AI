@@ -5,7 +5,8 @@ e monta a planilha e o texto do follow.
 
 Regras:
   - Toda mensagem cuja primeira linha é DESCARGA, ROTELE, ZERO HUM ou FOLLOW é uma VERSÃO da lista
-    (ela é reenviada a cada atualização).
+    (ela é reenviada a cada atualização). Sem esse título, vale a mensagem com pelo menos 3 linhas de
+    carreta e a estrutura da lista (🚚 ou ✅).
   - Só entram as carretas de descarga: Escala, Transferência (Aquidauana, Corumbá, Coxim) e Entrega
     ficam de fora. A carreta é identificada pela placa.
   - O follow é montado DEPOIS de cada mensagem "Status parque de Vasilhame". A referência é a última
@@ -14,6 +15,8 @@ Regras:
   - ✅ = descarregou (vale a primeira versão em que o ✅ aparece).
   - Carreta que estava numa versão e some da versão seguinte sem nunca ter recebido ✅ = "Saiu sem ✅"
     (alerta). Se ela voltar numa versão posterior, o alerta é cancelado.
+  - Carreta que estava na descarga e depois aparece na mensagem sem o título/bloco de descarga
+    continua valendo como descarga (não é "saiu sem ✅"); um ✅ fora da descarga não conta.
   - O próximo "Status parque de Vasilhame" fecha o follow: carreta sem ✅ na última versão antes
     dele = "Pendente no fechamento" (e continua no follow seguinte).
   - Mensagens soltas que citam a placa (ex.: "9A10 foi retirado 4 bc 350ml") vão para Comentários.
@@ -168,11 +171,11 @@ def interpretar_linha(bloco: str, revenda: str, placa: str, resto: str, original
     return Linha(bloco, revenda, placa.upper(), produtos, hora, ok, alerta, original.strip())
 
 
-def interpretar_follow(texto: str) -> tuple[str, list[Linha]]:
-    """Devolve (título, carretas da descarga) de uma versão da lista."""
+def interpretar_follow(texto: str) -> tuple[str, list[Linha], set[str]]:
+    """Devolve (título, carretas da descarga, placas que aparecem fora da descarga) de uma versão."""
     linhas = texto.splitlines()
     titulo = linhas[0].strip() if linhas else ""
-    bloco, revenda, na_descarga, saida = "", "", True, []
+    bloco, revenda, na_descarga, saida, fora = "", "", True, [], set()
     for i, linha in enumerate(linhas):
         crua = linha.strip()
         if not crua:
@@ -190,11 +193,13 @@ def interpretar_follow(texto: str) -> tuple[str, list[Linha]]:
             bloco = f"{revenda} {data}" if data else revenda
             na_descarga = True
             continue
-        if i == 0:
+        m = RE_PLACA.match(crua)
+        if i == 0 and not m:
             continue  # título ("DESCARGA 05/12")
         if not na_descarga:
+            if m:
+                fora.add(m.group(1).upper())  # Escala / Transferência / Entrega
             continue
-        m = RE_PLACA.match(crua)
         if m:
             saida.append(interpretar_linha(bloco, revenda, m.group(1), m.group(2), crua))
         elif saida and saida[-1].bloco == bloco:
@@ -211,7 +216,17 @@ def interpretar_follow(texto: str) -> tuple[str, list[Linha]]:
         if ln.placa not in vistas:
             vistas.add(ln.placa)
             unicas.append(ln)
-    return titulo, unicas
+    return titulo, unicas, fora
+
+
+def eh_lista(texto: str) -> bool:
+    """Versão da lista: título DESCARGA/ROTELE/ZERO HUM/FOLLOW, ou (sem título) pelo menos 3 linhas
+    de carreta com a cara da lista (🚚 ou ✅)."""
+    primeira = texto.splitlines()[0] if texto else ""
+    if TITULO_FOLLOW.match(primeira):
+        return True
+    carretas = sum(1 for linha in texto.splitlines() if RE_PLACA.match(linha))
+    return carretas >= 3 and ("\U0001f69a" in texto or OK in texto)
 
 
 # --------------------------------------------------------------------------- acompanhamento
@@ -236,6 +251,7 @@ class Carreta:
     saiu_por: str = ""
     alerta_hist: bool = False
     veio_do_anterior: bool = False
+    fora_da_descarga: bool = False    # saiu do bloco de descarga, mas continuou na mensagem
     corrigida_para: str = ""          # a placa foi trocada por outra com os mesmos produtos
     corrigida_de: str = ""
     comentarios: list[str] = field(default_factory=list)
@@ -255,6 +271,7 @@ class Follow:
     ultima_versao: list = field(default_factory=list)
     ultimo_titulo: str = ""
     ultima_versao_em: datetime | None = None
+    fora_na_ultima: set = field(default_factory=set)  # placas mantidas na última versão sem o título de descarga
 
 
 def acompanhar(mensagens: list[Mensagem]) -> list[Follow]:
@@ -262,7 +279,6 @@ def acompanhar(mensagens: list[Mensagem]) -> list[Follow]:
     anteriores: set = set()
     for msg in mensagens:
         atual = follows[-1]
-        primeira = msg.texto.splitlines()[0] if msg.texto else ""
         if VASILHAME.search(msg.texto[:200]):
             atual.fim = msg.quando
             descarregadas = [c for c in atual.carretas.values() if c.ok_em]
@@ -280,9 +296,13 @@ def acompanhar(mensagens: list[Mensagem]) -> list[Follow]:
             anteriores = set(novo.carretas)
             follows.append(novo)
             continue
-        if TITULO_FOLLOW.match(primeira):
-            titulo, linhas = interpretar_follow(msg.texto)
-            if not linhas:
+        if eh_lista(msg.texto):
+            titulo, linhas, fora = interpretar_follow(msg.texto)
+            # Estava na descarga e agora aparece na mensagem sem o título/bloco de descarga:
+            # continua valendo como descarga (não é "saiu sem ✅")
+            na_lista = {ln.placa for ln in linhas}
+            mantidas = [p for p in anteriores if p not in na_lista and p in fora]
+            if not linhas and not mantidas:
                 continue  # lista sem carreta de descarga: não é uma versão do follow
             atual.versoes += 1
             atuais = set()
@@ -296,6 +316,11 @@ def acompanhar(mensagens: list[Mensagem]) -> list[Follow]:
                 c.alerta_hist = c.alerta_hist or ln.alerta
                 if ln.ok and not c.ok_em:
                     c.ok_em, c.ok_por, c.ok_pos = msg.quando, msg.remetente, pos
+            for placa in mantidas:
+                c = atual.carretas[placa]
+                c.visto_ate, c.fora_da_descarga = msg.quando, True
+                c.saiu_em, c.saiu_por, c.corrigida_para = None, "", ""
+                atuais.add(placa)
             chegaram = {ln.placa: ln for ln in linhas if ln.placa not in anteriores}
             for placa in anteriores - atuais:
                 c = atual.carretas[placa]
@@ -308,7 +333,9 @@ def acompanhar(mensagens: list[Mensagem]) -> list[Follow]:
                     if nova:
                         atual.carretas[nova].corrigida_de = placa
             anteriores = atuais
-            atual.ultima_versao, atual.ultimo_titulo, atual.ultima_versao_em = linhas, titulo, msg.quando
+            versao = linhas + [atual.carretas[p].ultima for p in mantidas]
+            atual.ultima_versao, atual.ultimo_titulo, atual.ultima_versao_em = versao, titulo, msg.quando
+            atual.fora_na_ultima = set(mantidas)
             continue
         # Comentário solto que cita carretas do follow atual
         for placa in {p.upper() for p in RE_PLACA_SOLTA.findall(msg.texto)}:
@@ -373,7 +400,7 @@ def _aba(wb, nome, colunas):
 COLUNAS = [
     ("Follow", 30), ("Última descarregada antes do status", 30), ("Lista", 16), ("Bloco", 16),
     ("Revenda", 11), ("Placa", 9), ("Produtos / observação", 48), ("Hora informada", 9), ("Status", 20),
-    ("Teve ⚠️", 7), ("Veio da lista antes do status", 10), ("Entrou no follow", 16), ("Descarregou (✅) em", 16),
+    ("Teve ⚠️", 7), ("Apareceu fora do bloco de descarga", 10), ("Veio da lista antes do status", 10), ("Entrou no follow", 16), ("Descarregou (✅) em", 16),
     ("✅ postado por", 20), ("Saiu do follow em", 16), ("Saiu na lista de", 20), ("Última vez na lista", 16),
     ("Comentários no grupo", 60), ("Linha original", 60),
 ]
@@ -382,7 +409,7 @@ COLUNAS = [
 def linha_planilha(f: Follow, c: Carreta) -> list:
     return [nome_follow(f), desc_carreta(f.referencia), c.titulo, c.ultima.bloco or None, c.ultima.revenda or None,
             c.placa + (f" (era {c.corrigida_de})" if c.corrigida_de else ""), c.ultima.produtos,
-            c.ultima.hora or None, c.status, "Sim" if c.alerta_hist else "",
+            c.ultima.hora or None, c.status, "Sim" if c.alerta_hist else "", "Sim" if c.fora_da_descarga else "",
             "Sim" if c.veio_do_anterior else "", c.entrou, c.ok_em, c.ok_por or None, c.saiu_em,
             c.saiu_por or None, c.visto_ate, "\n".join(c.comentarios) or None, c.ultima.original]
 
@@ -396,9 +423,9 @@ def salvar_planilha(follows: list[Follow], caminho: Path) -> None:
             for alvo in [ws] + ([wa] if c.status in ("Saiu sem ✅", "Pendente no fechamento") else []):
                 alvo.append(linha_planilha(f, c))
                 r = alvo.max_row
-                for col in (12, 13, 15, 17):
+                for col in (13, 14, 16, 18):
                     alvo.cell(row=r, column=col).number_format = "DD/MM/YYYY HH:MM"
-                for col in (7, 18, 19):
+                for col in (7, 19, 20):
                     alvo.cell(row=r, column=col).alignment = Alignment(wrap_text=True, vertical="top")
                 if cor_do_status(c.status):
                     alvo.cell(row=r, column=9).fill = PatternFill("solid", fgColor=cor_do_status(c.status))
@@ -434,7 +461,8 @@ def texto_follow(f: Follow) -> str:
             linhas += ["", ln.bloco or "Descarga"]
             bloco_atual = ln.bloco
         partes = [ln.placa, ln.revenda if ln.revenda and ln.revenda not in (ln.bloco or "") else "", ln.produtos, ln.hora]
-        linhas.append(" ".join(p for p in partes if p) + (f" {OK}" if c.ok_em else ""))
+        linhas.append(" ".join(p for p in partes if p) + (f" {OK}" if c.ok_em else "")
+                      + (" (fora do bloco de descarga)" if c.fora_da_descarga and c.placa in f.fora_na_ultima else ""))
     feitas = sorted((c for c in f.carretas.values() if c.ok_em), key=lambda c: c.ok_em)
     if feitas:
         linhas += ["", f"{OK} Descarregadas desde o status ({len(feitas)}):"]
