@@ -17,13 +17,14 @@ if not defined PY (
   exit /b 1
 )
 
-rem Confere as bibliotecas; se faltar alguma, instala antes de comecar
-%PY% -c "import PIL, numpy, openpyxl, rapidocr, onnxruntime, neonize" >nul 2>nul
+rem Confere as bibliotecas que esta pasta usa (OCR so quando le o estoque); se faltar, instala
+set CHECAR=import json,os;c=json.load(open('config.json',encoding='utf-8')) if os.path.exists('config.json') else {};import openpyxl,neonize;exec('import PIL,numpy,rapidocr,onnxruntime') if c.get('estoque',True) else None
+%PY% -c "%CHECAR%" >nul 2>nul
 if errorlevel 1 (
   echo Faltam bibliotecas. Instalando agora, so desta vez (pode levar alguns minutos^)...
   echo.
   %PY% -m pip install -r requirements.txt
-  %PY% -c "import PIL, numpy, openpyxl, rapidocr, onnxruntime, neonize"
+  %PY% -c "%CHECAR%"
   if errorlevel 1 (
     echo.
     echo A instalacao nao terminou. Copie as mensagens acima e envie para quem esta te ajudando.
