@@ -504,6 +504,10 @@ def main() -> None:
     cliente.event(LoggedOutEv)(monitor.ao_desconectar_sessao)
     cliente.event(MessageEv)(monitor.ao_receber_mensagem)
 
+    try:  # cria a pasta de saída já ao ligar, para ela estar lá mesmo antes da primeira lista
+        monitor.registro.saida.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
     log.info(f"Saída: {monitor.registro.saida}")
     log.info("Conectando ao WhatsApp...")
 
@@ -533,6 +537,9 @@ def main() -> None:
         if monitor.grupo_jid and not monitor.encerrar.is_set():
             log.info(f'Acompanhando o grupo "{monitor.grupo_nome}". Deixe esta janela aberta ou minimizada '
                      f"(Ctrl+C para sair).")
+            if not monitor.registro.mensagens():
+                log.info("Aguardando a primeira lista no grupo: a planilha e o texto aparecem na pasta de "
+                         "saída alguns segundos depois dela (ou importe o histórico com importar_historico.bat).")
         while not monitor.encerrar.wait(1):
             pediram_para_parar()
     except KeyboardInterrupt:
