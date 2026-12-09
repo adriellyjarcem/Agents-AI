@@ -1,22 +1,26 @@
 #!/usr/bin/env python3
 """
-Follow de descarga: acompanha as carretas das listas postadas no grupo de logística
-(ROTELE / ZERO HUM / Escala / Transferência / Entrega) e monta a planilha e o resumo.
+Follow de descarga: acompanha as carretas da DESCARGA nas listas postadas no grupo de logística
+e monta a planilha e o texto do follow.
 
 Regras:
-  - Toda mensagem cuja primeira linha é DESCARGA, ROTELE, ZERO HUM ou FOLLOW é uma VERSÃO do
-    follow (a lista é reenviada a cada atualização).
-  - Carreta com ✅ = descarregou (vale a primeira versão em que o ✅ aparece).
-  - Carreta que estava numa versão e some da versão seguinte sem nunca ter recebido ✅
-    = "Saiu sem ✅" (alerta). Se ela voltar numa versão posterior, o alerta é cancelado.
-  - A mensagem "Status parque de Vasilhame" FECHA o ciclo: a última versão do follow antes dela é a
-    foto final. Carreta sem ✅ nessa foto = "Pendente no fechamento".
-  - Mensagens soltas que citam a carreta (ex.: "9A10 foi retirado 4 bc 350ml") vão para a coluna
-    Comentários.
+  - Toda mensagem cuja primeira linha é DESCARGA, ROTELE, ZERO HUM ou FOLLOW é uma VERSÃO da lista
+    (ela é reenviada a cada atualização).
+  - Só entram as carretas de descarga: Escala, Transferência (Aquidauana, Corumbá, Coxim) e Entrega
+    ficam de fora. A carreta é identificada pela placa.
+  - O follow é montado DEPOIS de cada mensagem "Status parque de Vasilhame". A referência é a última
+    carreta descarregada (✅) antes do status; as carretas sem ✅ da última lista antes do status
+    passam para o follow novo.
+  - ✅ = descarregou (vale a primeira versão em que o ✅ aparece).
+  - Carreta que estava numa versão e some da versão seguinte sem nunca ter recebido ✅ = "Saiu sem ✅"
+    (alerta). Se ela voltar numa versão posterior, o alerta é cancelado.
+  - O próximo "Status parque de Vasilhame" fecha o follow: carreta sem ✅ na última versão antes
+    dele = "Pendente no fechamento" (e continua no follow seguinte).
+  - Mensagens soltas que citam a placa (ex.: "9A10 foi retirado 4 bc 350ml") vão para Comentários.
 
 Entrada: a exportação do grupo (.zip ou .txt; Android ou iPhone).
-Saída: follow_descarga.xlsx (abas Carretas, Alertas, Ciclos) e follow_descarga.txt (texto pronto
-para colar no grupo, um bloco por ciclo).
+Saída: follow_descarga.xlsx (abas Carretas, Alertas, Follows) e follow_descarga.txt (texto pronto para
+colar no grupo, um bloco por follow, o mais recente primeiro).
 
 Uso:
     py follow_descarga.py "LOGÍSTICA - PUXADA#RETORNO.zip"
@@ -32,7 +36,7 @@ import tempfile
 import unicodedata
 import zipfile
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 try:
@@ -51,9 +55,10 @@ VASILHAME = re.compile(r"status\s+parque\s+de\s+vasilhame", re.IGNORECASE)
 RE_PLACA = re.compile(r"^\s*([0-9][A-Za-z][0-9]{2}|[A-Za-z]{3}[0-9][A-Za-z0-9][0-9]{2})(?![0-9A-Za-z])(.*)$")
 RE_PLACA_SOLTA = re.compile(r"(?<![0-9A-Za-z])([0-9][A-Za-z][0-9]{2}|[A-Za-z]{3}[0-9][A-Za-z0-9][0-9]{2})(?![0-9A-Za-z])")
 RE_BLOCO_REVENDA = re.compile(r"^\W*(?:(\d{1,2}/\d{1,2})\s+)?(ROTELE|ZERO\s*HUM)\b\s*(\d{1,2}/\d{1,2})?", re.IGNORECASE)
+RE_REVENDA_NA_LINHA = re.compile(r"^\W*(RT|ZH)\b\W*", re.IGNORECASE)
 RE_HORA = re.compile(r"(?:HR:?\s*)?(\d{1,2})[:h](\d{2})'?\s*(?:hr?s?)?", re.IGNORECASE)
 OK, ALERTA = "\u2705", "\u26a0"
-CIDADES_TRANSFERENCIA = {"aquidauana": "Aquidauana", "corumba": "Corumbá", "coxim": "Coxim"}
+FORA_DA_DESCARGA = ("escala", "transfer", "entrega", "aquidauana", "corumba", "coxim")
 
 
 def sem_acento(texto: str) -> str:
@@ -72,7 +77,7 @@ class Mensagem:
 
 def _datas(brutas, mes_primeiro: bool) -> list[datetime | None]:
     saida = []
-    for a, b, ano, hora, ampm, *_ in brutas:
+    for a, b, ano, hora, ampm in brutas:
         dia, mes = (int(b), int(a)) if mes_primeiro else (int(a), int(b))
         ano = int(ano) + (2000 if len(ano) == 2 else 0)
         h, m, *s = (int(x) for x in hora.split(":"))
@@ -95,18 +100,22 @@ def ler_exportacao(caminho: Path) -> list[Mensagem]:
             corpos.append([m.group(6).strip(), [m.group(7)]])
         elif corpos:
             corpos[-1][1].append(linha)
-    # Dia/mês ou mês/dia? A conversa é cronológica: fica a leitura que não volta no tempo
-    melhor = None
+    # Dia/mês ou mês/dia? Fica a leitura que (1) não volta no tempo, (2) não cai no futuro,
+    # (3) deixa a conversa mais curta e (4) fica mais perto de hoje ("12/8/26" = 8 de dezembro)
+    agora, melhor = datetime.now(), None
     for mes_primeiro in (False, True):
         datas = _datas(brutas, mes_primeiro)
         validas = [d for d in datas if d]
+        if not validas:
+            continue
         voltas = sum(1 for x, y in zip(validas, validas[1:]) if y < x)
-        # Empate (as duas leituras andam para a frente): fica a que deixa a conversa mais curta
-        # no tempo ("12/3" a "12/7" = 3 a 7 de dezembro, não 12 de março a 12 de julho)
-        dias = (max(validas) - min(validas)).days if validas else 0
-        pontos = ((len(datas) - len(validas)) * 1000 + voltas, dias)
+        futuras = sum(1 for d in validas if d > agora + timedelta(days=1))
+        pontos = ((len(datas) - len(validas)) * 1000 + voltas, futuras > 0,
+                  (max(validas) - min(validas)).days, abs((agora - max(validas)).days))
         if melhor is None or pontos < melhor[0]:
             melhor = (pontos, datas)
+    if melhor is None:
+        return []
     return [Mensagem(d, quem, "\n".join(linhas).strip())
             for d, (quem, linhas) in zip(melhor[1], corpos) if d is not None]
 
@@ -126,13 +135,13 @@ def achar_txt(origem: Path, tmp: Path) -> Path:
         return destino
 
 
-# --------------------------------------------------------------------------- uma versão do follow
+# --------------------------------------------------------------------------- uma versão da lista
 
 
 @dataclass
 class Linha:
-    bloco: str          # como aparece (ex.: "ROTELE 06/12")
-    categoria: str      # sem data, identifica a carreta entre versões (ex.: "ROTELE")
+    bloco: str       # seção onde está (ex.: "ROTELE 06/12", "Descarga 07/12")
+    revenda: str     # ROTELE / ZERO HUM, quando dá para saber
     placa: str
     produtos: str
     hora: str
@@ -141,9 +150,13 @@ class Linha:
     original: str
 
 
-def interpretar_linha(bloco: str, categoria: str, placa: str, resto: str, original: str) -> Linha:
+def interpretar_linha(bloco: str, revenda: str, placa: str, resto: str, original: str) -> Linha:
     ok, alerta = OK in resto, ALERTA in resto
     limpo = resto.replace(OK, " ").replace(ALERTA, " ").replace("\ufe0f", " ")
+    m = RE_REVENDA_NA_LINHA.match(limpo)
+    if m:  # "8B46 RT - BC 300", "5A94 ZH SPANTE 350"
+        revenda = "ROTELE" if m.group(1).upper() == "RT" else "ZERO HUM"
+        limpo = limpo[m.end():]
     hora = ""
     horas = list(RE_HORA.finditer(limpo))
     if horas:
@@ -152,53 +165,65 @@ def interpretar_linha(bloco: str, categoria: str, placa: str, resto: str, origin
             hora = f"{int(h.group(1)):02d}:{h.group(2)}"
             limpo = limpo[:h.start()] + " " + limpo[h.end():]
     produtos = re.sub(r"\s+", " ", limpo).strip(" -–/.")
-    return Linha(bloco, categoria, placa.upper(), produtos, hora, ok, alerta, original.strip())
+    return Linha(bloco, revenda, placa.upper(), produtos, hora, ok, alerta, original.strip())
 
 
 def interpretar_follow(texto: str) -> tuple[str, list[Linha]]:
-    """Devolve (título, carretas) de uma versão do follow."""
+    """Devolve (título, carretas da descarga) de uma versão da lista."""
     linhas = texto.splitlines()
     titulo = linhas[0].strip() if linhas else ""
-    bloco, categoria, transferencia, saida = "", "", False, []
-    for linha in linhas:
+    bloco, revenda, na_descarga, saida = "", "", True, []
+    for i, linha in enumerate(linhas):
         crua = linha.strip()
         if not crua:
             continue
         if crua.startswith("\U0001f69a"):  # 🚚 seção
             nome = crua.lstrip("\U0001f69a").strip()
-            chave = sem_acento(nome)
-            if chave.startswith("transfer"):
-                transferencia, bloco = True, "Transferência"
-            elif chave.startswith("escala"):
-                transferencia, bloco = False, "Escala"
-            elif chave.startswith("entrega"):
-                transferencia, bloco = False, "Entrega"
-            elif transferencia:
-                cidade = next((v for k, v in CIDADES_TRANSFERENCIA.items() if chave.startswith(k)), nome.title())
-                bloco = f"Transferência {cidade}"
-            else:
-                bloco = nome.title()
-            categoria = bloco
+            na_descarga = not sem_acento(nome).startswith(FORA_DA_DESCARGA)
+            bloco = nome.strip(" /").title() if na_descarga else ""
+            revenda = ""
             continue
-        revenda = RE_BLOCO_REVENDA.match(crua)
-        if revenda and not RE_PLACA.match(crua):
-            data = revenda.group(1) or revenda.group(3)
-            nome = "ZERO HUM" if sem_acento(revenda.group(2)).startswith("zero") else "ROTELE"
-            bloco = f"{nome} {data}" if data else nome
-            categoria, transferencia = nome, False
+        rv = RE_BLOCO_REVENDA.match(crua)
+        if rv and not RE_PLACA.match(crua):
+            data = rv.group(1) or rv.group(3)
+            revenda = "ZERO HUM" if sem_acento(rv.group(2)).startswith("zero") else "ROTELE"
+            bloco = f"{revenda} {data}" if data else revenda
+            na_descarga = True
+            continue
+        if i == 0:
+            continue  # título ("DESCARGA 05/12")
+        if not na_descarga:
             continue
         m = RE_PLACA.match(crua)
         if m:
-            saida.append(interpretar_linha(bloco or "ROTELE", categoria or "ROTELE", m.group(1), m.group(2), crua))
-    return titulo, saida
+            saida.append(interpretar_linha(bloco, revenda, m.group(1), m.group(2), crua))
+        elif saida and saida[-1].bloco == bloco:
+            # Produtos na linha de baixo da placa ("8J97 RT" / "CHOPP 30L/CHOPP 50L/ORI 600.")
+            ultima = saida[-1]
+            extra = interpretar_linha(bloco, ultima.revenda, ultima.placa, crua, crua)
+            ultima.produtos = " / ".join(p for p in (ultima.produtos, extra.produtos) if p)
+            ultima.hora = ultima.hora or extra.hora
+            ultima.ok, ultima.alerta = ultima.ok or extra.ok, ultima.alerta or extra.alerta
+            ultima.original += " | " + crua
+    # Mesma placa duas vezes na mesma lista: vale a primeira
+    vistas, unicas = set(), []
+    for ln in saida:
+        if ln.placa not in vistas:
+            vistas.add(ln.placa)
+            unicas.append(ln)
+    return titulo, unicas
 
 
-# --------------------------------------------------------------------------- acompanhamento por ciclo
+# --------------------------------------------------------------------------- acompanhamento
+
+
+def produtos_iguais(a: str, b: str) -> bool:
+    chave = lambda t: re.sub(r"[^0-9a-z]", "", sem_acento(t))  # noqa: E731
+    return bool(chave(a)) and chave(a) == chave(b)
 
 
 @dataclass
 class Carreta:
-    bloco: str
     placa: str
     entrou: datetime
     entrou_por: str
@@ -206,99 +231,106 @@ class Carreta:
     visto_ate: datetime
     ok_em: datetime | None = None
     ok_por: str = ""
-    saiu_em: datetime | None = None   # versão em que sumiu sem ✅
+    ok_pos: int = 0
+    saiu_em: datetime | None = None
     saiu_por: str = ""
     alerta_hist: bool = False
-    mudou_para: str = ""              # seção para onde foi, se saiu desta seção mas continuou no follow
+    veio_do_anterior: bool = False
+    corrigida_para: str = ""          # a placa foi trocada por outra com os mesmos produtos
+    corrigida_de: str = ""
     comentarios: list[str] = field(default_factory=list)
     titulo: str = ""
-
-    @property
-    def status(self) -> str:
-        return self._status
-
-    def definir_status(self, ciclo_fechado: bool, presente_no_fim: bool) -> None:
-        if self.ok_em:
-            self._status = "Descarregou ✅"
-        elif not presente_no_fim and self.mudou_para:
-            self._status = f"Mudou de seção (→ {self.mudou_para})"
-        elif not presente_no_fim:
-            self._status = "Saiu sem ✅"
-        elif ciclo_fechado:
-            self._status = "Pendente no fechamento"
-        else:
-            self._status = "No follow"
+    status: str = ""
 
 
 @dataclass
-class Ciclo:
+class Follow:
     numero: int
-    inicio: datetime | None
-    fim: datetime | None = None          # horário do Status parque de Vasilhame que fechou
-    fechado_por: str = ""
+    status_em: datetime | None          # "Status parque de Vasilhame" que abriu este follow
+    status_por: str = ""
+    referencia: Carreta | None = None   # última descarregada antes do status
+    fim: datetime | None = None         # próximo status, que fechou este follow
     versoes: int = 0
-    carretas: dict = field(default_factory=dict)  # (bloco, placa) -> Carreta
+    carretas: dict = field(default_factory=dict)   # placa -> Carreta
     ultima_versao: list = field(default_factory=list)
     ultimo_titulo: str = ""
     ultima_versao_em: datetime | None = None
 
 
-def acompanhar(mensagens: list[Mensagem]) -> list[Ciclo]:
-    ciclos = [Ciclo(1, mensagens[0].quando if mensagens else None)]
+def acompanhar(mensagens: list[Mensagem]) -> list[Follow]:
+    follows = [Follow(0, None)]  # o trecho antes do primeiro status serve só de referência
     anteriores: set = set()
     for msg in mensagens:
-        ciclo = ciclos[-1]
+        atual = follows[-1]
         primeira = msg.texto.splitlines()[0] if msg.texto else ""
         if VASILHAME.search(msg.texto[:200]):
-            ciclo.fim, ciclo.fechado_por = msg.quando, msg.remetente
-            ciclos.append(Ciclo(ciclo.numero + 1, msg.quando))
-            anteriores = set()
+            atual.fim = msg.quando
+            descarregadas = [c for c in atual.carretas.values() if c.ok_em]
+            ref = max(descarregadas, key=lambda c: (c.ok_em, c.ok_pos)) if descarregadas else atual.referencia
+            novo = Follow(atual.numero + 1, msg.quando, msg.remetente, ref)
+            # As carretas sem ✅ da última lista antes do status continuam no follow novo
+            for ln in atual.ultima_versao:
+                c = atual.carretas[ln.placa]
+                if not c.ok_em:
+                    novo.carretas[ln.placa] = Carreta(ln.placa, c.entrou, c.entrou_por, ln, c.visto_ate,
+                                                      alerta_hist=c.alerta_hist, veio_do_anterior=True,
+                                                      titulo=c.titulo)
+            novo.ultima_versao = [ln for ln in atual.ultima_versao if ln.placa in novo.carretas]
+            novo.ultimo_titulo, novo.ultima_versao_em = atual.ultimo_titulo, atual.ultima_versao_em
+            anteriores = set(novo.carretas)
+            follows.append(novo)
             continue
         if TITULO_FOLLOW.match(primeira):
             titulo, linhas = interpretar_follow(msg.texto)
             if not linhas:
-                continue
-            ciclo.versoes += 1
+                continue  # lista sem carreta de descarga: não é uma versão do follow
+            atual.versoes += 1
             atuais = set()
-            for ln in linhas:
-                chave = (ln.categoria, ln.placa)
-                if chave in atuais:
-                    continue  # mesma carreta repetida no mesmo bloco: vale a primeira
-                atuais.add(chave)
-                c = ciclo.carretas.get(chave)
+            for pos, ln in enumerate(linhas):
+                atuais.add(ln.placa)
+                c = atual.carretas.get(ln.placa)
                 if c is None:
-                    c = ciclo.carretas[chave] = Carreta(ln.bloco, ln.placa, msg.quando, msg.remetente, ln, msg.quando)
-                c.ultima, c.visto_ate, c.titulo, c.bloco = ln, msg.quando, titulo, ln.bloco
-                c.saiu_em, c.mudou_para = None, ""  # voltou à lista: cancela o "saiu sem ✅"
-                if ln.alerta:
-                    c.alerta_hist = True
+                    c = atual.carretas[ln.placa] = Carreta(ln.placa, msg.quando, msg.remetente, ln, msg.quando)
+                c.ultima, c.visto_ate, c.titulo = ln, msg.quando, titulo
+                c.saiu_em, c.saiu_por, c.corrigida_para = None, "", ""  # está na lista: cancela a saída
+                c.alerta_hist = c.alerta_hist or ln.alerta
                 if ln.ok and not c.ok_em:
-                    c.ok_em, c.ok_por = msg.quando, msg.remetente
-            blocos_por_placa = {}
-            for ln in linhas:
-                blocos_por_placa.setdefault(ln.placa, ln.bloco)
-            for chave in anteriores - atuais:
-                c = ciclo.carretas[chave]
+                    c.ok_em, c.ok_por, c.ok_pos = msg.quando, msg.remetente, pos
+            chegaram = {ln.placa: ln for ln in linhas if ln.placa not in anteriores}
+            for placa in anteriores - atuais:
+                c = atual.carretas[placa]
                 if not c.ok_em and c.saiu_em is None:
                     c.saiu_em, c.saiu_por = msg.quando, msg.remetente
-                    # Continua na mensagem em outra seção (ex.: Escala -> Transferência): não é "saiu"
-                    c.mudou_para = blocos_por_placa.get(c.placa, "")
+                    # Mesmos produtos com outra placa na mesma lista = placa corrigida, não saída
+                    nova = next((p for p, ln in chegaram.items()
+                                 if produtos_iguais(ln.produtos, c.ultima.produtos)), "")
+                    c.corrigida_para = nova
+                    if nova:
+                        atual.carretas[nova].corrigida_de = placa
             anteriores = atuais
-            ciclo.ultima_versao, ciclo.ultimo_titulo, ciclo.ultima_versao_em = linhas, titulo, msg.quando
+            atual.ultima_versao, atual.ultimo_titulo, atual.ultima_versao_em = linhas, titulo, msg.quando
             continue
-        # Comentário solto que cita carretas do ciclo
+        # Comentário solto que cita carretas do follow atual
         for placa in {p.upper() for p in RE_PLACA_SOLTA.findall(msg.texto)}:
-            for (bloco, p), c in ciclo.carretas.items():
-                if p == placa:
-                    resumo = re.sub(r"\s+", " ", msg.texto)[:160]
-                    c.comentarios.append(f"{msg.quando:%d/%m %H:%M} {msg.remetente}: {resumo}")
-    if not ciclos[-1].versoes and len(ciclos) > 1:
-        ciclos.pop()  # nada depois do último Status parque de Vasilhame
-    for ciclo in ciclos:
-        presentes = {(ln.categoria, ln.placa) for ln in ciclo.ultima_versao}
-        for chave, c in ciclo.carretas.items():
-            c.definir_status(ciclo.fim is not None, chave in presentes)
-    return [c for c in ciclos if c.versoes]
+            if placa in atual.carretas:
+                resumo = re.sub(r"\s+", " ", msg.texto)[:160]
+                atual.carretas[placa].comentarios.append(f"{msg.quando:%d/%m %H:%M} {msg.remetente}: {resumo}")
+    for f in follows:
+        presentes = {ln.placa for ln in f.ultima_versao}
+        for c in f.carretas.values():
+            if c.ok_em:
+                c.status = "Descarregou ✅"
+            elif c.corrigida_para and (c.placa not in presentes or c.saiu_em):
+                c.status = f"Placa corrigida (→ {c.corrigida_para})"
+            elif c.placa not in presentes or c.saiu_em:
+                c.status = "Saiu sem ✅"
+            elif f.fim:
+                c.status = "Pendente no fechamento"
+            else:
+                c.status = "No follow"
+    # O follow é montado depois do status; sem nenhum status na exportação, vale a conversa toda
+    depois_do_status = [f for f in follows if f.status_em]
+    return depois_do_status or [f for f in follows if f.versoes]
 
 
 # --------------------------------------------------------------------------- saídas
@@ -308,12 +340,21 @@ CORES = {"Descarregou ✅": "C6EFCE", "Saiu sem ✅": "FFC7CE", "Pendente no fec
 
 
 def cor_do_status(status: str):
-    return "DDEBF7" if status.startswith("Mudou") else CORES.get(status)
+    return "DDEBF7" if status.startswith("Placa corrigida") else CORES.get(status)
 
 
-def nome_ciclo(c: Ciclo) -> str:
-    fim = f"{c.fim:%d/%m %H:%M}" if c.fim else "aberto"
-    return f"{c.inicio:%d/%m %H:%M} a {fim}"
+def nome_follow(f: Follow) -> str:
+    inicio = f"status {f.status_em:%d/%m %H:%M}" if f.status_em else "sem status de vasilhame"
+    fim = f"fechado {f.fim:%d/%m %H:%M}" if f.fim else "aberto"
+    return f"{inicio} ({fim})"
+
+
+def desc_carreta(c: Carreta | None) -> str:
+    if c is None:
+        return "-"
+    partes = [c.placa, c.ultima.revenda, c.ultima.produtos]
+    quando = f" (✅ {c.ok_em:%d/%m %H:%M})" if c.ok_em else ""
+    return " ".join(p for p in partes if p) + quando
 
 
 def _aba(wb, nome, colunas):
@@ -329,85 +370,95 @@ def _aba(wb, nome, colunas):
     return ws
 
 
-COLUNAS_CARRETAS = [
-    ("Ciclo", 22), ("Fechado (vasilhame)", 12), ("Follow", 16), ("Bloco", 20), ("Placa", 10),
-    ("Produtos / observação", 48), ("Hora informada", 10), ("Status", 22), ("Teve ⚠️", 8),
-    ("Entrou no follow", 16), ("Descarregou (✅) em", 16), ("✅ postado por", 20),
-    ("Saiu do follow em", 16), ("Última vez no follow", 16), ("Comentários no grupo", 60), ("Linha original", 60),
+COLUNAS = [
+    ("Follow", 30), ("Última descarregada antes do status", 30), ("Lista", 16), ("Bloco", 16),
+    ("Revenda", 11), ("Placa", 9), ("Produtos / observação", 48), ("Hora informada", 9), ("Status", 20),
+    ("Teve ⚠️", 7), ("Veio da lista antes do status", 10), ("Entrou no follow", 16), ("Descarregou (✅) em", 16),
+    ("✅ postado por", 20), ("Saiu do follow em", 16), ("Saiu na lista de", 20), ("Última vez na lista", 16),
+    ("Comentários no grupo", 60), ("Linha original", 60),
 ]
 
 
-def linha_planilha(ciclo: Ciclo, c: Carreta) -> list:
-    return [nome_ciclo(ciclo), "Sim" if ciclo.fim else "Não", c.titulo, c.bloco, c.placa, c.ultima.produtos,
-            c.ultima.hora or None, c.status, "Sim" if c.alerta_hist else "", c.entrou, c.ok_em, c.ok_por or None,
-            c.saiu_em, c.visto_ate, "\n".join(c.comentarios) or None, c.ultima.original]
+def linha_planilha(f: Follow, c: Carreta) -> list:
+    return [nome_follow(f), desc_carreta(f.referencia), c.titulo, c.ultima.bloco or None, c.ultima.revenda or None,
+            c.placa + (f" (era {c.corrigida_de})" if c.corrigida_de else ""), c.ultima.produtos,
+            c.ultima.hora or None, c.status, "Sim" if c.alerta_hist else "",
+            "Sim" if c.veio_do_anterior else "", c.entrou, c.ok_em, c.ok_por or None, c.saiu_em,
+            c.saiu_por or None, c.visto_ate, "\n".join(c.comentarios) or None, c.ultima.original]
 
 
-def salvar_planilha(ciclos: list[Ciclo], caminho: Path) -> None:
+def salvar_planilha(follows: list[Follow], caminho: Path) -> None:
     wb = Workbook()
     wb.remove(wb.active)
-    ws = _aba(wb, "Carretas", COLUNAS_CARRETAS)
-    wa = _aba(wb, "Alertas", COLUNAS_CARRETAS)
-    for ciclo in reversed(ciclos):  # ciclo mais recente primeiro
-        for c in sorted(ciclo.carretas.values(), key=lambda c: c.entrou):
+    ws, wa = _aba(wb, "Carretas", COLUNAS), _aba(wb, "Alertas", COLUNAS)
+    for f in reversed(follows):  # mais recente primeiro
+        for c in sorted(f.carretas.values(), key=lambda c: c.entrou):
             for alvo in [ws] + ([wa] if c.status in ("Saiu sem ✅", "Pendente no fechamento") else []):
-                alvo.append(linha_planilha(ciclo, c))
+                alvo.append(linha_planilha(f, c))
                 r = alvo.max_row
-                for col in (10, 11, 13, 14):
+                for col in (12, 13, 15, 17):
                     alvo.cell(row=r, column=col).number_format = "DD/MM/YYYY HH:MM"
-                for col in (6, 15, 16):
+                for col in (7, 18, 19):
                     alvo.cell(row=r, column=col).alignment = Alignment(wrap_text=True, vertical="top")
-                cor = cor_do_status(c.status)
-                if cor:
-                    alvo.cell(row=r, column=8).fill = PatternFill("solid", fgColor=cor)
-    wc = _aba(wb, "Ciclos", [("Ciclo", 22), ("Fechado por", 22), ("Versões do follow", 10), ("Carretas", 10),
-                             ("Descarregaram ✅", 12), ("Saíram sem ✅", 12), ("Pendentes no fechamento", 14),
-                             ("No follow", 10), ("Mudaram de seção", 10)])
-    for ciclo in reversed(ciclos):
-        st = [c.status for c in ciclo.carretas.values()]
-        wc.append([nome_ciclo(ciclo), ciclo.fechado_por or "(aberto)", ciclo.versoes, len(st),
+                if cor_do_status(c.status):
+                    alvo.cell(row=r, column=9).fill = PatternFill("solid", fgColor=cor_do_status(c.status))
+    wf = _aba(wb, "Follows", [("Follow", 30), ("Status de vasilhame postado por", 22),
+                              ("Última descarregada antes do status", 40), ("Versões da lista", 10),
+                              ("Carretas", 9), ("Descarregaram ✅", 12), ("Saíram sem ✅", 11),
+                              ("Pendentes no fechamento", 13), ("No follow", 9), ("Placas corrigidas", 10)])
+    for f in reversed(follows):
+        st = [c.status for c in f.carretas.values()]
+        wf.append([nome_follow(f), f.status_por or None, desc_carreta(f.referencia), f.versoes, len(st),
                    st.count("Descarregou ✅"), st.count("Saiu sem ✅"), st.count("Pendente no fechamento"),
-                   st.count("No follow"), sum(1 for x in st if x.startswith("Mudou"))])
-    for aba in (ws, wa, wc):
+                   st.count("No follow"), sum(1 for x in st if x.startswith("Placa corrigida"))])
+    for aba in (ws, wa, wf):
         if aba.max_row > 1:
             aba.auto_filter.ref = f"A1:{get_column_letter(aba.max_column)}{aba.max_row}"
     caminho.parent.mkdir(parents=True, exist_ok=True)
     wb.save(caminho)
 
 
-def texto_follow(ciclo: Ciclo) -> str:
-    """Resumo no formato do grupo: a última versão do ciclo, com os alertas no fim."""
-    situacao = (f"fechado pelo Status parque de Vasilhame {ciclo.fim:%d/%m %H:%M}" if ciclo.fim
-                else f"em aberto, última versão {ciclo.ultima_versao_em:%d/%m %H:%M}")
-    linhas = [f"Follow Descarga - {ciclo.ultimo_titulo}", f"({situacao})"]
+def texto_follow(f: Follow) -> str:
+    linhas = ["Follow Descarga"]
+    if f.status_em:
+        linhas.append(f"Após o Status parque de Vasilhame de {f.status_em:%d/%m %H:%M}")
+        linhas.append(f"Última descarregada antes do status: {desc_carreta(f.referencia)}")
+    if f.fim:
+        linhas.append(f"(fechado pelo status de {f.fim:%d/%m %H:%M})")
+    elif f.ultima_versao_em:
+        linhas.append(f"(em aberto, lista de {f.ultima_versao_em:%d/%m %H:%M})")
     bloco_atual = None
-    for ln in ciclo.ultima_versao:
-        c = ciclo.carretas[(ln.categoria, ln.placa)]
+    for ln in f.ultima_versao:
+        c = f.carretas[ln.placa]
         if ln.bloco != bloco_atual:
-            linhas += ["", ln.bloco]
+            linhas += ["", ln.bloco or "Descarga"]
             bloco_atual = ln.bloco
-        partes = [ln.placa, ln.produtos, ln.hora]
-        marca = OK if c.ok_em else ("⏳" if ciclo.fim else "")
-        linhas.append(" ".join(p for p in partes if p) + (f" {marca}" if marca else ""))
-    saiu = [c for c in ciclo.carretas.values() if c.status == "Saiu sem ✅"]
-    pend = [c for c in ciclo.carretas.values() if c.status == "Pendente no fechamento"]
+        partes = [ln.placa, ln.revenda if ln.revenda and ln.revenda not in (ln.bloco or "") else "", ln.produtos, ln.hora]
+        linhas.append(" ".join(p for p in partes if p) + (f" {OK}" if c.ok_em else ""))
+    feitas = sorted((c for c in f.carretas.values() if c.ok_em), key=lambda c: c.ok_em)
+    if feitas:
+        linhas += ["", f"{OK} Descarregadas desde o status ({len(feitas)}):"]
+        linhas += [f"{c.placa} {c.ultima.produtos} - {c.ok_em:%d/%m %H:%M}".replace("  ", " ") for c in feitas]
+    saiu = sorted((c for c in f.carretas.values() if c.status == "Saiu sem ✅"), key=lambda c: c.saiu_em or c.visto_ate)
     if saiu:
-        linhas += ["", f"{ALERTA}\ufe0f Saíram do follow sem ✅:"]
-        linhas += [f"{c.placa} ({c.bloco}) - {c.ultima.produtos or 'sem produtos'} - saiu em {c.saiu_em:%d/%m %H:%M}"
-                   for c in sorted(saiu, key=lambda c: c.saiu_em)]
+        linhas += ["", f"{ALERTA}\ufe0f Saíram do follow sem {OK} ({len(saiu)}):"]
+        linhas += [f"{c.placa} {c.ultima.produtos} - saiu em {(c.saiu_em or c.visto_ate):%d/%m %H:%M}"
+                   + (f" (lista de {c.saiu_por})" if c.saiu_por else "") for c in saiu]
+    trocas = [c for c in f.carretas.values() if c.status.startswith("Placa corrigida")]
+    if trocas:
+        linhas += ["", f"🔁 Placas corrigidas na lista ({len(trocas)}):"]
+        linhas += [f"{c.placa} → {c.corrigida_para} ({c.saiu_em:%d/%m %H:%M}, lista de {c.saiu_por})" for c in trocas]
+    pend = [c for c in f.carretas.values() if c.status == "Pendente no fechamento"]
     if pend:
-        linhas += ["", "⏳ Sem ✅ no fechamento:"]
-        linhas += [f"{c.placa} ({c.bloco}) - {c.ultima.produtos or 'sem produtos'}" for c in pend]
-    total = len(ciclo.carretas)
-    ok = sum(1 for c in ciclo.carretas.values() if c.ok_em)
-    linhas += ["", f"Descarregaram: {ok} de {total} carretas no ciclo."]
+        linhas += ["", f"⏳ Sem {OK} no fechamento ({len(pend)}):"] + [f"{c.placa} {c.ultima.produtos}" for c in pend]
+    linhas += ["", f"Descarregaram {len(feitas)} de {len(f.carretas)} carretas neste follow."]
     return "\n".join(linhas)
 
 
 def main() -> None:
     p = argparse.ArgumentParser(description="Monta o follow de descarga a partir da exportação do grupo.")
     p.add_argument("origem", type=Path, help="o .zip exportado do grupo ou o .txt da conversa")
-    p.add_argument("--saida", type=Path, default=Path("."), help="pasta da planilha e do resumo (padrão: atual)")
+    p.add_argument("--saida", type=Path, default=Path("."), help="pasta da planilha e do texto (padrão: atual)")
     args = p.parse_args()
     if not args.origem.exists():
         sys.exit(f"Não encontrei {args.origem}")
@@ -416,27 +467,26 @@ def main() -> None:
         mensagens = ler_exportacao(achar_txt(args.origem, Path(tmp)))
     if not mensagens:
         sys.exit("Não encontrei mensagens na exportação.")
-    ciclos = acompanhar(mensagens)
-    if not ciclos:
-        sys.exit("Não encontrei nenhuma lista de follow (DESCARGA / ROTELE / ZERO HUM) na exportação.")
+    follows = acompanhar(mensagens)
+    if not follows:
+        sys.exit("Não encontrei nenhuma lista de descarga (DESCARGA / ROTELE / ZERO HUM) na exportação.")
 
-    planilha = args.saida / "follow_descarga.xlsx"
-    resumo = args.saida / "follow_descarga.txt"
+    planilha, resumo = args.saida / "follow_descarga.xlsx", args.saida / "follow_descarga.txt"
     try:
-        salvar_planilha(ciclos, planilha)
+        salvar_planilha(follows, planilha)
     except PermissionError:
         sys.exit(f"Não consegui salvar {planilha}. Ela está aberta no Excel? Feche e rode de novo.")
-    textos = [texto_follow(c) for c in reversed(ciclos)]
+    textos = [texto_follow(f) for f in reversed(follows)]
     resumo.write_text(("\n\n" + "-" * 40 + "\n\n").join(textos) + "\n", encoding="utf-8-sig")
 
-    print(f"{len(mensagens)} mensagens de {mensagens[0].quando:%d/%m} a {mensagens[-1].quando:%d/%m}; "
-          f"{len(ciclos)} ciclos de follow.")
-    for c in reversed(ciclos):
-        st = [x.status for x in c.carretas.values()]
-        print(f"  Ciclo {nome_ciclo(c)}: {c.versoes} versões, {len(st)} carretas, "
-              f"{st.count('Descarregou ✅')} descarregaram, {st.count('Saiu sem ✅')} saíram sem ✅, "
-              f"{st.count('Pendente no fechamento')} pendentes no fechamento")
-    print(f"\nPlanilha: {planilha}\nResumo:   {resumo}\n")
+    print(f"{len(mensagens)} mensagens de {mensagens[0].quando:%d/%m/%Y} a {mensagens[-1].quando:%d/%m/%Y}.")
+    if not follows[0].status_em:
+        print("ATENÇÃO: não há 'Status parque de Vasilhame' nesta exportação; o follow cobre a conversa toda.")
+    for f in reversed(follows):
+        st = [c.status for c in f.carretas.values()]
+        print(f"  Follow {nome_follow(f)}: {len(st)} carretas, {st.count('Descarregou ✅')} descarregaram, "
+              f"{st.count('Saiu sem ✅')} saíram sem ✅, {st.count('Pendente no fechamento')} pendentes")
+    print(f"\nPlanilha: {planilha}\nTexto:    {resumo}\n")
     print(textos[0])
 
 

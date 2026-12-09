@@ -171,15 +171,18 @@ direto para um `.zip`. Rodar de novo com uma exportação mais nova só acrescen
 
 ## Follow de descarga (grupo de logística)
 
-`follow_descarga.py` lê a exportação do grupo de logística e acompanha as carretas das listas
-(ROTELE, ZERO HUM, Escala, Transferência por cidade e Entrega), que são reenviadas a cada atualização:
+`follow_descarga.py` lê a exportação do grupo de logística e acompanha as carretas da **descarga** nas
+listas que são reenviadas a cada atualização (blocos ROTELE / ZERO HUM / "🚚DESCARGA dd/mm").
+**Escala, Transferência e Entrega ficam de fora.**
 
-- **✅ = descarregou** (vale a primeira versão da lista em que o ✅ aparece).
-- **Saiu sem ✅**: a carreta estava numa versão e sumiu da seguinte sem ter recebido ✅ (alerta). Se
-  ela voltar depois, o alerta é cancelado; se só passou para outra seção (ex.: Escala → Transferência),
-  o status é "Mudou de seção".
-- **Ciclo**: a mensagem "Status parque de Vasilhame" fecha o ciclo; a última versão antes dela é a foto
-  final, e carreta sem ✅ nela fica "Pendente no fechamento".
+- O follow é montado **depois de cada "Status parque de Vasilhame"**. A referência é a última carreta
+  descarregada (✅) antes do status; as carretas sem ✅ da última lista antes do status continuam no follow.
+- **✅ = descarregou** (vale a primeira lista em que o ✅ aparece).
+- **Saiu sem ✅**: a carreta estava numa lista e sumiu da seguinte sem ter recebido ✅ (alerta). Se ela
+  voltar depois, o alerta é cancelado.
+- **Placa corrigida**: sumiu, mas na mesma lista apareceu outra placa com os mesmos produtos
+  (ex.: 7G87 → 7G86). Fica registrado, sem alerta.
+- O próximo status fecha o follow: o que estiver sem ✅ fica "Pendente no fechamento".
 - Mensagens soltas que citam a placa (ex.: "9A10 foi retirado 4 bc 350ml") vão para a coluna Comentários.
 
 No celular: grupo → ⋮ → Mais → Exportar conversa (sem mídia basta). Depois, no cmd:
@@ -188,10 +191,9 @@ No celular: grupo → ⋮ → Mais → Exportar conversa (sem mídia basta). Dep
 py follow_descarga.py "C:\caminho\LOGÍSTICA - PUXADA#RETORNO.zip" --saida "C:\caminho\da\pasta"
 ```
 
-Gera `follow_descarga.xlsx` (abas Carretas, Alertas e Ciclos) e `follow_descarga.txt` (o "Follow
-Descarga" de cada ciclo pronto para colar no grupo, o mais recente primeiro). Cada execução refaz os
-arquivos a partir da exportação inteira. Aceita exportação do Android e do iPhone (descobre sozinho se
-a data vem como dia/mês ou mês/dia).
+Gera `follow_descarga.xlsx` (abas Carretas, Alertas e Follows) e `follow_descarga.txt` (o "Follow
+Descarga" pronto para colar no grupo, o mais recente primeiro). Cada execução refaz os arquivos a partir
+da exportação inteira. Aceita exportação do Android e do iPhone.
 
 ## Testar a leitura de uma imagem
 
