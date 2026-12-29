@@ -58,6 +58,9 @@ SAIDA_PADRAO = PASTA / "saida"
 # Só uma cópia do monitor por pasta (porta local, não abre nada para a rede)
 PORTA_TRAVA = 50000 + int(hashlib.sha1(str(PASTA).casefold().encode()).hexdigest(), 16) % 1000
 SAIDA_JA_RODANDO = 3
+SAIDA_ATUALIZAR = 4  # o iniciar.bat atualiza a biblioteca do WhatsApp (neonize) e abre de novo
+ESPERA_CONEXAO = 180  # segundos: sem conectar nem mostrar QR code nesse tempo, o monitor reinicia
+ARQUIVO_ATUALIZACAO = PASTA / "neonize_atualizado_em.txt"
 ESPERA_FOLLOW = 8          # segundos sem mensagem nova antes de refazer o follow
 ESPERA_TENTAR = 60         # segundos entre tentativas quando a planilha está aberta / pasta indisponível
 ESPERA_ALERTA = timedelta(minutes=3)  # a carreta precisa continuar fora do follow por 3 min antes do alerta
@@ -83,6 +86,24 @@ def configurar_log(arquivo: bool = True) -> None:
         log.addHandler(f)
     log.setLevel(logging.INFO)
     log.propagate = False  # o neonize configura o log geral; evita mensagens duplicadas
+    if arquivo:
+        # Avisos e erros da própria conexão do WhatsApp também vão para o monitor.log (no modo oculto
+        # ninguém vê a janela, e sem isso uma conexão recusada não deixava rastro)
+        do_whatsapp = logging.FileHandler(PASTA / "monitor.log", encoding="utf-8")
+        do_whatsapp.setLevel(logging.WARNING)
+        do_whatsapp.setFormatter(logging.Formatter("%(asctime)s  WhatsApp: %(message)s", "%d/%m/%Y %H:%M:%S"))
+        for nome in ("whatsmeow", "Whatsmeow"):
+            logging.getLogger(nome).setLevel(logging.WARNING)
+            logging.getLogger(nome).addHandler(do_whatsapp)
+
+
+def pode_tentar_atualizar() -> bool:
+    """Tentar atualizar o neonize no máximo a cada 12 h quando o motivo do travamento é incerto."""
+    try:
+        ultima = datetime.fromisoformat(ARQUIVO_ATUALIZACAO.read_text().strip())
+    except (OSError, ValueError):
+        return True
+    return datetime.now() - ultima > timedelta(hours=12)
 
 
 def ler_config() -> dict:
@@ -412,6 +433,8 @@ class Monitor:
         self.grupo_nome = config.get("grupo_nome", "")
         self.fila: queue.Queue = queue.Queue()
         self.conectado = threading.Event()
+        self.qr_mostrado = False
+        self.codigo_saida = None
         self.encerrar = threading.Event()
         self.trava = threading.Lock()
         self.antes_da_escolha: list = []  # mensagens de grupo que chegaram antes de achar o grupo
@@ -422,7 +445,32 @@ class Monitor:
 
     # ---------------------------------------------------------------- eventos do WhatsApp
 
+    MOTIVOS = {
+        "CLIENT_OUTDATED": "versão da biblioteca neonize desatualizada",
+        "TEMP_BANNED": "o número foi bloqueado temporariamente pelo WhatsApp",
+        "LOGGED_OUT": "este aparelho foi desconectado no celular",
+        "MAIN_DEVICE_GONE": "o celular principal não está mais ativo no WhatsApp",
+        "UNKNOWN_LOGOUT": "a sessão foi encerrada pelo WhatsApp",
+        "SERVICE_UNAVAILABLE": "o WhatsApp está fora do ar",
+        "INTERNAL_SERVER_ERROR": "erro nos servidores do WhatsApp",
+    }
+
+    def ao_falhar_conexao(self, cliente, evento) -> None:
+        valor = evento.DESCRIPTOR.fields_by_name["Reason"].enum_type.values_by_number.get(evento.Reason)
+        nome = valor.name if valor else str(evento.Reason)
+        log.error(f"O WhatsApp recusou a conexão: {self.MOTIVOS.get(nome, nome)}"
+                  + (f" ({evento.Message})" if evento.Message else ""))
+        if nome == "CLIENT_OUTDATED":
+            self.ao_ficar_desatualizado(cliente, evento)
+
+    def ao_ficar_desatualizado(self, _cliente, _evento) -> None:
+        log.error("O WhatsApp recusou esta versão da biblioteca neonize (desatualizada). "
+                  "O monitor vai atualizá-la e abrir de novo.")
+        self.codigo_saida = SAIDA_ATUALIZAR
+        self.encerrar.set()
+
     def ao_receber_qr(self, _cliente, dados: bytes) -> None:
+        self.qr_mostrado = True
         import segno
         qr = segno.make_qr(dados)
         qr.save(ARQUIVO_QR, scale=8, border=4)
@@ -624,7 +672,7 @@ def main() -> None:
 
     try:
         from neonize.client import NewClient
-        from neonize.events import ConnectedEv, LoggedOutEv, MessageEv
+        from neonize.events import ClientOutdatedEv, ConnectedEv, ConnectFailureEv, LoggedOutEv, MessageEv
     except ImportError:
         ARQUIVO_PID.unlink(missing_ok=True)
         sys.exit("Falta a biblioteca neonize. Rode o instalar.bat, ou: py -m pip install -r requirements.txt")
@@ -636,6 +684,8 @@ def main() -> None:
     cliente.event.qr(monitor.ao_receber_qr)
     cliente.event(ConnectedEv)(monitor.ao_conectar)
     cliente.event(LoggedOutEv)(monitor.ao_desconectar_sessao)
+    cliente.event(ConnectFailureEv)(monitor.ao_falhar_conexao)
+    cliente.event(ClientOutdatedEv)(monitor.ao_ficar_desatualizado)
     cliente.event(MessageEv)(monitor.ao_receber_mensagem)
 
     try:  # cria a pasta de saída já ao ligar, para ela estar lá mesmo antes da primeira lista
@@ -666,8 +716,21 @@ def main() -> None:
         return monitor.encerrar.is_set()
 
     try:
+        inicio_conexao = time.monotonic()
         while not monitor.conectado.wait(1):
             if pediram_para_parar():
+                break
+            if not monitor.qr_mostrado and time.monotonic() - inicio_conexao > ESPERA_CONEXAO:
+                # Travou em "Conectando...": rede bloqueando o WhatsApp ou biblioteca desatualizada
+                if pode_tentar_atualizar():
+                    log.error(f"Não conectou ao WhatsApp em {ESPERA_CONEXAO // 60} min. Vou atualizar a biblioteca "
+                              "neonize e tentar de novo. Se continuar, a rede pode estar bloqueando o WhatsApp Web.")
+                    monitor.codigo_saida = SAIDA_ATUALIZAR
+                else:
+                    log.error(f"Não conectou ao WhatsApp em {ESPERA_CONEXAO // 60} min (a biblioteca já foi "
+                              "atualizada há pouco). Confira a internet e se a rede não bloqueia o WhatsApp Web; "
+                              "o monitor tenta de novo em 30 s.")
+                monitor.encerrar.set()
                 break
         if monitor.conectado.is_set() and monitor.grupo_jid is None and not monitor.encerrar.is_set():
             if not monitor.escolher_grupo(cliente, args.grupo):
@@ -689,6 +752,8 @@ def main() -> None:
         except Exception:
             pass
         ARQUIVO_PID.unlink(missing_ok=True)
+    if monitor.codigo_saida is not None:
+        sys.exit(monitor.codigo_saida)
     sys.exit(0 if monitor.grupo_jid else 1)
 
 

@@ -1,2 +1,2 @@
 openpyxl>=3.1
-neonize>=0.10,<0.11
+neonize>=0.15

@@ -39,6 +39,13 @@ if errorlevel 1 (
 :inicio
 if exist parar.flag goto parado
 %PY% monitorar_grupo.py %*
+rem Codigo 4: o WhatsApp recusou a versao da biblioteca (ou nao conectou): atualiza e abre de novo
+if errorlevel 4 if not errorlevel 5 (
+  echo Atualizando a biblioteca do WhatsApp (neonize^)...
+  %PY% -m pip install --upgrade neonize
+  %PY% -c "import datetime; open('neonize_atualizado_em.txt','w').write(datetime.datetime.now().isoformat())"
+  goto inicio
+)
 rem Codigo 3: ja existe um monitor rodando; nao abre outro
 if errorlevel 3 if not errorlevel 4 (
   call :pausa
