@@ -46,8 +46,6 @@ sys.path.insert(0, str(PASTA))
 try:
     import coletar_imagens as ci  # noqa: E402
     from leitor_informe import ErroLeitura, LeitorInforme  # noqa: E402
-    from visitas import ColetorVisitas  # noqa: E402
-    from follow_ao_vivo import ColetorFollow  # noqa: E402
 except ModuleNotFoundError as erro:
     sys.exit(f"Falta a biblioteca '{erro.name}'. Rode o instalar.bat, ou no cmd, nesta pasta:\n"
              f"  py -m pip install -r requirements.txt")
@@ -177,6 +175,7 @@ class Monitor:
         # Visitas: mensagens e fotos de um contato (conversa individual), uma pasta por visita
         self.visitas = None
         if config.get("visitas_contato") and config.get("visitas_pasta"):
+            from visitas import ColetorVisitas  # só quando as visitas estão ligadas nesta pasta
             self.visitas = ColetorVisitas(PASTA / "visitas", Path(config["visitas_pasta"]), config["visitas_contato"])
         self.visitas_pendente = self.visitas is not None  # ao abrir, confere as pastas uma vez
         self.ultima_tentativa_visitas = 0.0
@@ -184,6 +183,7 @@ class Monitor:
         # Follow de descarga: mensagens de texto do grupo de logística
         self.follow = None
         if config.get("follow_saida") and (config.get("follow_grupo_jid") or config.get("follow_grupo_nome")):
+            from follow_ao_vivo import ColetorFollow  # só quando o follow está ligado nesta pasta
             self.follow = ColetorFollow(PASTA / "follow", Path(config["follow_saida"]))
         self.follow_jid = config.get("follow_grupo_jid")
         self.antes_do_follow: list = []  # mensagens de grupo que chegaram antes de achar o grupo do follow
